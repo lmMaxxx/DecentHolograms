@@ -28,6 +28,7 @@ import org.bukkit.Location;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
+import org.bukkit.scheduler.BukkitRunnable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -151,6 +152,7 @@ public class HologramLine extends HologramObject {
 
     private volatile boolean containsAnimations;
     private volatile boolean containsPlaceholders;
+    private final Map<UUID, BukkitRunnable> pendingDisplayTasks = new ConcurrentHashMap<>();
 
     /*
      *	Constructors
@@ -433,26 +435,25 @@ public class HologramLine extends HologramObject {
      * @param players Given players.
      */
     public void show(Player... players) {
-        synchronized (renderMutex) {
-            if (isDisabled()) {
-                return;
+    synchronized (renderMutex) {
+        if (isDisabled()) {
+            return;
+        }
+        hidePreviousIfNecessary();
+        List<Player> playerList = getPlayers(false, players);
+        for (Player player : playerList) {
+            if (player == null) {
+                continue;
             }
-            hidePreviousIfNecessary();
-            List<Player> playerList = getPlayers(false, players);
-            for (Player player : playerList) {
-                if (player == null) {
-                    continue;
-                }
-                if (parent != null && parent.getParent().isHideState(player)) {
-                    continue;
-                }
-                if (!isVisible(player) && canShow(player) && isInDisplayRange(player)) {
-                    renderer.display(player, getPartData(player, true, false));
-                    viewers.add(player.getUniqueId());
-                }
+            if (parent != null && parent.getParent().isHideState(player)) {
+                continue;
+            }
+            if (!isVisible(player) && canShow(player) && isInDisplayRange(player)) {
+                scheduleDelayedDisplay(player); // dein Delay
             }
         }
     }
+}
 
     /**
      * Update this line for given players.
@@ -582,26 +583,74 @@ public class HologramLine extends HologramObject {
      *
      * @param players Given players.
      */
-    public void hide(Player... players) {
-        synchronized (renderMutex) {
-            hidePreviousIfNecessary();
-            List<Player> playerList = getPlayers(true, players);
-            for (Player player : playerList) {
-                renderer.hide(player);
-                viewers.remove(player.getUniqueId());
+public void hide(Player... players) {
+    synchronized (renderMutex) {
+        hidePreviousIfNecessary();
+
+        if (players == null || players.length == 0) {
+            cancelAllPendingDisplays();
+        } else {
+            for (Player player : players) {
+                if (player != null) {
+                    cancelPendingDisplay(player.getUniqueId());
+                }
             }
+        }
+
+        List<Player> playerList = getPlayers(true, players);
+        for (Player player : playerList) {
+            renderer.hide(player);
+            viewers.remove(player.getUniqueId());
+        }
+    }
+}
+
+
+private void hidePreviousIfNecessary() {
+    if (previousRenderer == null) {
+        return;
+    }
+    getViewerPlayers().forEach(previousRenderer::hide);
+    previousRenderer = null;
+}
+
+    private void scheduleDelayedDisplay(@NonNull Player player) {
+        UUID uuid = player.getUniqueId();
+        cancelPendingDisplay(uuid);
+        BukkitRunnable task = new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (!pendingDisplayTasks.remove(uuid, this)) {
+                    return;
+                }
+                Player current = Bukkit.getPlayer(uuid);
+                if (current == null || !current.isOnline()) {
+                    return;
+                }
+                if (isDisabled() || isVisible(current) || !canShow(current) || !isInDisplayRange(current)) {
+                    return;
+                }
+                if (parent != null && parent.getParent().isHideState(current)) {
+                    return;
+                }
+                renderer.display(current, getPartData(current, true, false));
+                viewers.add(uuid);
+            }
+        };
+        pendingDisplayTasks.put(uuid, task);
+        task.runTaskLater(DECENT_HOLOGRAMS.getPlugin(), 20L);
+    }
+
+    private void cancelPendingDisplay(@NonNull UUID uuid) {
+        BukkitRunnable task = pendingDisplayTasks.remove(uuid);
+        if (task != null) {
+            task.cancel();
         }
     }
 
-    private void hidePreviousIfNecessary() {
-        synchronized (renderMutex) {
-            if (previousRenderer == null) {
-                return;
-            }
-
-            getViewerPlayers().forEach(previousRenderer::hide);
-            previousRenderer = null;
-        }
+    private void cancelAllPendingDisplays() {
+        pendingDisplayTasks.values().forEach(BukkitRunnable::cancel);
+        pendingDisplayTasks.clear();
     }
 
     public boolean isInDisplayRange(@NonNull Player player) {
